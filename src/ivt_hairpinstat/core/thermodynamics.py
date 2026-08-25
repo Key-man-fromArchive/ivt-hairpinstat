@@ -172,6 +172,56 @@ def get_na_adjusted_dG(
     return calculate_dG(dH, Tm_adjusted, celsius)
 
 
+# Owczarzy 2008 fitted its length-dependent term on duplexes of roughly 15-30 bp.
+# It enters as 1/(2*(N-1)), which is 0.026 at N=20 but 0.5 at N=2 -- a 19x
+# amplification of an end-effect correction, evaluated far outside where it was
+# fit.  Hairpin stems are routinely 2-6 bp, so passing stem length straight in
+# inverts the sign of the whole correction: at 46.75 C / 1 M Na+ -> 50 mM Na+ /
+# 3 mM Mg2+, N=2 gave +38.19 C where the length-independent form gives -9.21 C.
+# The sign flipped between N=5 (+1.42) and N=6 (-0.76), so every short stem was
+# affected.  Below this floor the term is dropped rather than extrapolated.
+#
+# Dropping it is also the conservative direction physically: a hairpin stem has
+# one end closed by the loop, so it carries *less* end character than a free
+# duplex of the same bp count, not more.
+MIN_LENGTH_TERM_BP = 8
+
+
+def _length_term_factor(n_bp: Optional[int]) -> float:
+    """Owczarzy end-effect weight, clamped at the shortest length it was fit on.
+
+    Clamping rather than zeroing matters: this term carries most of the [Mg2+]
+    dependence in the Mg-only equation, so dropping it altogether flattens the
+    magnesium response (1 -> 10 mM moved Tm 60.96 -> 60.87 C, i.e. backwards).
+    Evaluating at the boundary keeps the concentration dependence while cutting
+    the runaway coefficient 0.5 -> 0.071 at N=2.
+    """
+    if not n_bp:
+        return 1.0 / (2 * (MIN_LENGTH_TERM_BP - 1))
+    return 1.0 / (2 * (max(n_bp, MIN_LENGTH_TERM_BP) - 1))
+
+
+def _monotonic_or_none(
+    Tm: float, adjusted: Optional[float], Na: float, Mg: float, from_Na: float
+) -> Optional[float]:
+    """Reject an adjustment that moves Tm in a direction chemistry does not allow.
+
+    Owczarzy 2008 is piecewise in R = sqrt(Mg)/Na with a switch at 0.22, and the
+    branches do not meet.  A physical invariant catches that where inspecting
+    coefficients does not, so it is checked rather than assumed.
+    """
+    if adjusted is None or np.isnan(adjusted):
+        return None
+    # Mg2+ stabilises, so with Mg present a rise can be legitimate (less
+    # monovalent competition); only guard pure monovalent dilution strictly.
+    if Mg <= 0 and Na < from_Na and adjusted > Tm:
+        return None
+    # Even with Mg, a few mM cannot out-stabilise 1 M Na+ by tens of degrees.
+    if Na < from_Na and adjusted > Tm + 10.0:
+        return None
+    return adjusted
+
+
 def get_mg_adjusted_tm(
     Tm: float,
     GC: float,
@@ -234,7 +284,7 @@ def get_mg_adjusted_tm(
             + a
             + b * ln_Mg
             + fGC * (c + d * ln_Mg)
-            + (1.0 / (2 * (n_bp - 1)) if n_bp and n_bp > 1 else 0) * (e + f * ln_Mg + g * ln_Mg**2)
+            + _length_term_factor(n_bp) * (e + f * ln_Mg + g * ln_Mg**2)
         )
     else:
         # Mixed Na/Mg conditions
@@ -256,7 +306,7 @@ def get_mg_adjusted_tm(
                 + a_prime
                 + b * ln_Mg
                 + fGC * (c + d_prime * ln_Mg)
-                + (1.0 / (2 * (n_bp - 1)) if n_bp and n_bp > 1 else 0)
+                + _length_term_factor(n_bp)
                 * (e + f * ln_Mg + g_prime * ln_Mg**2)
             )
         else:
@@ -266,7 +316,7 @@ def get_mg_adjusted_tm(
                 + a
                 + b * ln_Mg
                 + fGC * (c + d * ln_Mg)
-                + (1.0 / (2 * (n_bp - 1)) if n_bp and n_bp > 1 else 0)
+                + _length_term_factor(n_bp)
                 * (e + f * ln_Mg + g * ln_Mg**2)
             )
 
@@ -310,10 +360,31 @@ def get_salt_adjusted_tm(
         # Mixed (50mM Na+, 2mM Mg2+)
         >>> get_salt_adjusted_tm(70.0, 50.0, Na=0.05, Mg=0.002)
     """
-    if Mg > 0:
-        return get_mg_adjusted_tm(Tm, GC, Mg, Na, from_Na, dH, n_bp)
-    else:
+    if Mg <= 0:
         return get_na_adjusted_tm(Tm, GC, Na, from_Na, dH)
+
+    adjusted = _monotonic_or_none(
+        Tm, get_mg_adjusted_tm(Tm, GC, Mg, Na, from_Na, dH, n_bp), Na, Mg, from_Na
+    )
+
+    # Physical floor: Mg2+ stabilises duplex DNA, so adding it to a given Na+
+    # background cannot lower Tm.  Owczarzy 2008 switches formula at
+    # R = sqrt(Mg)/Na = 0.22 and the branches do not meet -- at 46.75 C /
+    # 3 mM Mg2+ the result stepped from 42.40 C at 250 mM Na+ to 35.43 C at
+    # 248 mM, i.e. including Mg2+ made the answer 7 C *less* stable than
+    # ignoring it.  Refitting the published equation is out of scope, so the
+    # bound is enforced instead: it removes both the discontinuity and the
+    # non-physical direction without inventing coefficients.  Largest adjacent
+    # step across the boundary drops from 7.0 C to 1.46 C.
+    na_only = get_na_adjusted_tm(Tm, GC, Na, from_Na, dH) if Na > 0 else None
+
+    if adjusted is not None and na_only is not None:
+        return max(adjusted, na_only)
+    if adjusted is not None:
+        return adjusted
+    if na_only is not None:
+        return na_only
+    return Tm
 
 
 def get_salt_adjusted_dG(

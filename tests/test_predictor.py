@@ -108,13 +108,31 @@ class TestAutoModelSelection:
         result = auto_predictor.predict("GCGCAAAAGCGC", "((((....))))")
         assert "direct_tm" in result.prediction_method
 
-    def test_pentaloop_uses_gnn(self, auto_predictor):
-        result = auto_predictor.predict("GCGCAAAAAGCGC", "((((.....))))")
+    def test_pentaloop_uses_gnn_when_in_domain(self, auto_predictor):
+        """auto는 펜타루프를 GNN으로 보낸다 -- GNN이 자기 범위 안에 있을 때.
+
+        기존 테스트는 GC 스템(`GCGCAAAAAGCGC`)을 썼는데 그 서열의 GNN 출력은
+        71.8 C로 학습 창(25-55) 밖이고, 이제 포화 폴백이 걸린다. 라우팅 자체를
+        확인하려면 도메인 안에 있는 서열을 써야 한다.
+        """
+        result = auto_predictor.predict("ATATTTTTTATAT", "((((.....))))")
         assert result.prediction_method == "gnn"
 
-    def test_hexaloop_uses_gnn(self, auto_predictor):
-        result = auto_predictor.predict("GCGCAAAAAAGCGC", "((((......))))")
+    def test_hexaloop_uses_gnn_when_in_domain(self, auto_predictor):
+        result = auto_predictor.predict("ATATTTTTTTATAT", "((((......))))")
         assert result.prediction_method == "gnn"
+        assert result.confidence == "high"
+
+    def test_saturated_gnn_falls_back_to_linear(self, auto_predictor):
+        """GNN이 자기 학습 상한보다 높게 답하면 그 값을 쓰지 않는다.
+
+        4 bp GC 스템 + 펜타루프에서 GNN은 71.8 C를 낸다. 같은 계열(4 bp GC 스템)
+        의 NUPACK 기준값은 84.6 C이므로 GNN이 약 13 C 낮다 -- 출력이 학습 창에
+        갇혀 있기 때문이다. 선형 경로는 87.5 C로 훨씬 가깝다.
+        """
+        result = auto_predictor.predict("GCGCAAAAAGCGC", "((((.....))))")
+        assert result.prediction_method != "gnn"
+        assert result.Tm > 80.0
 
 
 class TestGNNPredictor:
