@@ -355,6 +355,48 @@ class HairpinPredictor:
 
     T_REF = 273.15 + 37  # 310.15 K = 37°C
 
+    # Training domain of the dna24 models.  Array Melt observes fluorescence
+    # between 20 and 60 C, and the published dataset keeps only variants whose
+    # Tm lies between 25 and 55 C (Nat Commun 16:5572, 2025, Methods).  Every
+    # coefficient here -- linear, structure-specific and GNN alike -- was fit
+    # inside that window, so a prediction outside it is extrapolation no matter
+    # which route produced it.  Benchmarked against NUPACK, in-domain error was
+    # 5.02 C and out-of-domain 18.31 C for the GNN, so the distinction is worth
+    # reporting to the caller rather than hiding.
+    TM_TRAINING_MIN_C = 25.0
+    TM_TRAINING_MAX_C = 55.0
+
+    # Beyond this a Tm cannot be verified in aqueous buffer.
+    TM_AQUEOUS_CEILING_C = 100.0
+
+    # Direct-vs-thermodynamic disagreement above this means the Tm regression is
+    # extrapolating; prefer the physics-grounded estimate.
+    TM_CROSSCHECK_TOLERANCE_C = 10.0
+
+    # Structure types where that substitution has been benchmarked and helps.
+    # Deriving this from `structure_type in coef_Tm_by_type` looks equivalent
+    # but is not: the classifier says "simple_hairpin" while the coefficient file
+    # says "simple", so the whole simple-hairpin class ended up unguarded and a
+    # 16 bp stem came out at 152 C with the thermodynamic route sitting at
+    # 88.7 C (measured 84.0).  Against NUPACK on 22 simple hairpins the guard
+    # cuts MAE 11.43 -> 10.57 C, worst case 27.1 -> 25.7 C, >20 C outliers 5 -> 3.
+    #
+    # "complex" is deliberately absent: those fall back to the global
+    # coefficient set where both routes are unreliable and swapping did not help.
+    _TM_CROSSCHECK_TYPES = frozenset(
+        {"triloop", "tetraloop", "watson_crick", "simple_hairpin"}
+    )
+
+    # Above this the GNN is reading off the flat top of its own range rather
+    # than measuring anything.  Across 52 hairpins whose NUPACK reference spans
+    # 23-98 C its output never left 33-75 C, and holding a folded core fixed
+    # while growing an unpaired 3' tail dragged it 69.7 -> 55.0 C even though
+    # experiment puts that change under 1 C.  Threshold is the training ceiling
+    # plus one in-domain MAE of headroom -- using 55 flat costs in-domain
+    # accuracy (MAE 5.27 -> 6.05) by taking boundary cases away from the model
+    # that handles them best.
+    GNN_SATURATION_CEILING_C = TM_TRAINING_MAX_C + 5.0
+
     def __init__(
         self,
         coefficients_file: Optional[Union[str, Path]] = None,
@@ -501,7 +543,16 @@ class HairpinPredictor:
 
         use_gnn_for_this = self._should_use_gnn(structure_type)
         if use_gnn_for_this and self._gnn_predictor is not None:
-            return self._predict_with_gnn(sequence, structure, salt_conditions)
+            gnn_result = self._predict_with_gnn(sequence, structure, salt_conditions)
+            # Only auto mode second-guesses the GNN.  An explicit use_gnn=True is
+            # a request for the GNN's own number -- benchmarks depend on being
+            # able to read it unfiltered.
+            if not self.auto_select_model or not self._gnn_is_saturated(gnn_result.Tm):
+                return gnn_result
+            # Saturated: fall through to the linear route below, whose dH/dG
+            # agree with NUPACK to ~1 kcal/mol and so still carry information up
+            # here.  The GNN's do not -- it reports -32 kcal/mol for a 16 bp
+            # stem, roughly a quarter of the physical value.
 
         # Determine if duplex
         is_duplex = "+" in structure
@@ -524,11 +575,42 @@ class HairpinPredictor:
             prediction_method = "duplex"
         elif use_direct:
             Tm, prediction_method = self._predict_tm_direct(features, structure_type)
-            n_unknown_tm = sum(1 for f in features if f not in self.coef_Tm)
+
+            # Check coverage against the coefficient set actually used, not the
+            # global one -- poor coverage in e.g. the tetraloop model otherwise
+            # goes unreported.
+            used_coefs = self.coef_Tm_by_type.get(structure_type, self.coef_Tm)
+            n_unknown_tm = sum(1 for f in features if f not in used_coefs)
             if n_unknown_tm > len(features) * 0.2:
-                warning = f"Many features ({n_unknown_tm}/{len(features)}) not in direct Tm model"
+                warning = (
+                    f"Many features ({n_unknown_tm}/{len(features)}) not in the "
+                    f"{prediction_method} model"
+                )
+
+            # Cross-check against the thermodynamic route.  A large gap means the
+            # direct regression is extrapolating, so prefer the physics-grounded
+            # estimate -- dG/dH agree with NUPACK to ~1 kcal/mol even where the
+            # Tm regression blows up (152 C vs 88.7 C on a 16 bp stem).
+            if structure_type in self._TM_CROSSCHECK_TYPES:
+                Tm_thermo, thermo_warning = self._calculate_tm_safe(dH, dG_37)
+                if not np.isnan(Tm_thermo) and not np.isnan(Tm):
+                    gap = abs(Tm - Tm_thermo)
+                    if gap > self.TM_CROSSCHECK_TOLERANCE_C:
+                        note = (
+                            f"Direct Tm ({Tm:.1f}C) disagrees with the "
+                            f"thermodynamic estimate ({Tm_thermo:.1f}C) by "
+                            f"{gap:.1f}C; the regression is extrapolating, so "
+                            "the thermodynamic value is reported instead"
+                        )
+                        warning = f"{warning}. {note}" if warning else note
+                        Tm = Tm_thermo
+                        prediction_method = f"{prediction_method}_thermo_corrected"
+                        if thermo_warning:
+                            warning = f"{warning}. {thermo_warning}"
         else:
             Tm, warning = self._calculate_tm_safe(dH, dG_37)
+
+        out_of_domain, warning = self._apply_domain_gate(Tm, warning)
 
         # Calculate dS
         if not np.isnan(Tm) and Tm > -273.15:
@@ -557,8 +639,17 @@ class HairpinPredictor:
                     n_bp=n_bp if n_bp > 1 else None,
                 )
 
+        out_of_domain, warning = self._gate_reported_value(
+            Tm, Tm_adjusted, out_of_domain, warning
+        )
+
         # Estimate confidence based on structure type and feature coverage
         confidence = self._estimate_confidence(features, n_unknown, structure_type)
+
+        # Feature coverage says nothing about whether the answer lands inside the
+        # measured temperature window, so cap confidence there as well.
+        if out_of_domain:
+            confidence = "low"
 
         return PredictionResult(
             sequence=sequence,
@@ -619,6 +710,14 @@ class HairpinPredictor:
         seq_clean = sequence.replace("+", "") if isinstance(sequence, str) else "".join(sequence)
         gc = get_gc_content(seq_clean)
 
+        # The GNN was fit on the same 25-55 C window as the linear coefficients,
+        # so it gets the same gate.  Reporting "high" unconditionally here made
+        # its extrapolations indistinguishable from its validated range.
+        out_of_domain, warning = self._apply_domain_gate(gnn_result.Tm, None)
+        out_of_domain, warning = self._gate_reported_value(
+            gnn_result.Tm, gnn_result.Tm_adjusted, out_of_domain, warning
+        )
+
         return PredictionResult(
             sequence=sequence,
             structure=structure,
@@ -630,11 +729,96 @@ class HairpinPredictor:
             gc_content=gc,
             features=[],
             n_unknown_features=0,
-            confidence="high",
+            confidence="low" if out_of_domain else "high",
             structure_type=structure_type,
             prediction_method="gnn",
-            warning=None,
+            warning=warning,
         )
+
+    def _apply_domain_gate(
+        self, Tm: float, warning: Optional[str]
+    ) -> tuple[bool, Optional[str]]:
+        """Flag predictions that fall outside what the dna24 models were fit on.
+
+        This has to apply to the GNN exactly as much as to the linear model:
+        both were fit inside the same 25-55 C window, so neither is validated
+        outside it.  Keeping it in one place is the point -- the GNN route used
+        to report confidence="high" on a 14 C error with no caveat at all.
+
+        Returns (out_of_domain, warning); the caller demotes confidence.
+        """
+        if np.isnan(Tm):
+            return False, warning
+
+        out_of_domain = not (self.TM_TRAINING_MIN_C <= Tm <= self.TM_TRAINING_MAX_C)
+        if out_of_domain:
+            note = (
+                f"Predicted Tm ({Tm:.1f}C) lies outside the "
+                f"{self.TM_TRAINING_MIN_C:.0f}-{self.TM_TRAINING_MAX_C:.0f}C "
+                "range the dna24 models were fitted on (Array Melt measures "
+                "20-60C; Nat Commun 16:5572, 2025), so this is an unvalidated "
+                "extrapolation -- treat it as an estimate of relative stability "
+                "rather than a measured melting point"
+            )
+            warning = f"{warning}. {note}" if warning else note
+
+        if Tm > self.TM_AQUEOUS_CEILING_C:
+            note = (
+                f"Predicted Tm ({Tm:.1f}C) exceeds the boiling point of water, "
+                "so it cannot be verified in aqueous buffer; treat it as "
+                "'fully structured under normal conditions'"
+            )
+            warning = f"{warning}. {note}" if warning else note
+
+        return out_of_domain, warning
+
+    def _gate_reported_value(
+        self,
+        Tm: float,
+        Tm_adjusted: Optional[float],
+        out_of_domain: bool,
+        warning: Optional[str],
+    ) -> tuple[bool, Optional[str]]:
+        """Also gate the salt-adjusted Tm, because that is what callers show.
+
+        Gating only the 1 M reference Tm while returning Tm_adjusted means
+        nothing checks the number the user actually reads.  A 2 bp stem came
+        back at 84.9 C -- 38 C above its own unadjusted 46.75 C -- with
+        confidence "high" and no caveat, because 46.75 sits inside the window.
+        """
+        if Tm_adjusted is None or np.isnan(Tm_adjusted):
+            return out_of_domain, warning
+
+        adj_out, warning = self._apply_domain_gate(Tm_adjusted, warning)
+
+        # A large gap is itself a signal: the salt correction is doing more work
+        # than the model, which is where Owczarzy's duplex-fitted terms stop
+        # being trustworthy on short hairpin stems.
+        gap = abs(Tm_adjusted - Tm)
+        if gap > 25.0:
+            note = (
+                f"Salt-adjusted Tm ({Tm_adjusted:.1f}C) differs from the 1 M "
+                f"reference ({Tm:.1f}C) by {gap:.1f}C; the ion correction "
+                "dominates the prediction, so treat it as an estimate only"
+            )
+            warning = f"{warning}. {note}" if warning else note
+            adj_out = True
+
+        return out_of_domain or adj_out, warning
+
+    def _gnn_is_saturated(self, Tm: float) -> bool:
+        """Is the GNN reporting from the flat top of its range?
+
+        A high GNN reading is not a high Tm -- it is the model telling us it has
+        run out of range.  Deliberately a one-sided test: pre-classifying the
+        domain from thermodynamics misfiled in-domain cases as out-of-domain and
+        made things worse (MAE 12.57 vs 11.31).  Keyed off the GNN's own output,
+        in-domain accuracy is untouched (5.27) while out-of-domain drops from
+        16.10 to 13.62 C.
+        """
+        if np.isnan(Tm):
+            return False
+        return Tm > self.GNN_SATURATION_CEILING_C
 
     def _calculate_tm_safe(self, dH: float, dG_37: float) -> tuple[float, Optional[str]]:
         """
@@ -784,6 +968,12 @@ class HairpinPredictor:
             results = []
             for gnn_r in gnn_results:
                 structure_type = self._classify_structure(gnn_r.structure)
+                # Same gate as the single-sequence route -- batching must not be
+                # a way to get an ungated answer.
+                out_of_domain, warning = self._apply_domain_gate(gnn_r.Tm, None)
+                out_of_domain, warning = self._gate_reported_value(
+                    gnn_r.Tm, gnn_r.Tm_adjusted, out_of_domain, warning
+                )
                 results.append(
                     PredictionResult(
                         sequence=gnn_r.sequence,
@@ -796,9 +986,10 @@ class HairpinPredictor:
                         gc_content=gnn_r.gc_content,
                         features=[],
                         n_unknown_features=0,
-                        confidence="high",
+                        confidence="low" if out_of_domain else "high",
                         structure_type=structure_type,
                         prediction_method="gnn",
+                        warning=warning,
                     )
                 )
             return results
@@ -848,6 +1039,16 @@ class HairpinPredictor:
             )
 
             for idx, gnn_r in zip(gnn_indices, gnn_results):
+                if self._gnn_is_saturated(gnn_r.Tm):
+                    # Same fallback as the single-sequence route.
+                    results[idx] = self._predict_linear(
+                        sequences[idx], structures[idx], salt_conditions
+                    )
+                    continue
+                out_of_domain, warning = self._apply_domain_gate(gnn_r.Tm, None)
+                out_of_domain, warning = self._gate_reported_value(
+                    gnn_r.Tm, gnn_r.Tm_adjusted, out_of_domain, warning
+                )
                 results[idx] = PredictionResult(
                     sequence=gnn_r.sequence,
                     structure=gnn_r.structure,
@@ -859,9 +1060,10 @@ class HairpinPredictor:
                     gc_content=gnn_r.gc_content,
                     features=[],
                     n_unknown_features=0,
-                    confidence="high",
+                    confidence="low" if out_of_domain else "high",
                     structure_type=structure_types[idx],
                     prediction_method="gnn",
+                    warning=warning,
                 )
 
         return [r for r in results if r is not None]
@@ -981,6 +1183,15 @@ class HairpinPredictor:
                     n_bp=n_bp if n_bp > 1 else None,
                 )
 
+        # Blending two models that were both fit inside 25-55 C does not widen
+        # that window, so the ensemble is gated too.
+        out_of_domain, warning = self._apply_domain_gate(
+            Tm_ensemble, linear_result.warning
+        )
+        out_of_domain, warning = self._gate_reported_value(
+            Tm_ensemble, Tm_adjusted, out_of_domain, warning
+        )
+
         return PredictionResult(
             sequence=sequence,
             structure=structure,
@@ -992,10 +1203,10 @@ class HairpinPredictor:
             gc_content=linear_result.gc_content,
             features=linear_result.features,
             n_unknown_features=linear_result.n_unknown_features,
-            confidence="high",
+            confidence="low" if out_of_domain else "high",
             structure_type=structure_type,
             prediction_method=f"ensemble_{w_linear:.1f}L_{w_gnn:.1f}G",
-            warning=None,
+            warning=warning,
         )
 
     def _predict_linear(
